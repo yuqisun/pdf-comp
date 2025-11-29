@@ -1,0 +1,7 @@
+# PDF Comparison Tool Dependencies
+
+# PDF text extraction and rendering
+PyMuPDF>=1.23.0
+
+# Testing
+pytest>=7.0.0
