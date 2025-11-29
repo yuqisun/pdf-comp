@@ -9,7 +9,7 @@ from typing import List, Dict, Tuple, Optional
 
 import fitz  # PyMuPDF
 
-from .comparator import ComparisonResult, DiffType, LineDiff
+from .comparator import ComparisonResult, DiffType, LineDiff, WordDiff
 from .extractor import PDFContent, TextLine
 
 
@@ -34,6 +34,9 @@ class HighlightInfo:
 def collect_highlights(comparison: ComparisonResult, is_file_a: bool) -> Dict[int, List[HighlightInfo]]:
     """Collect highlight information from comparison results.
     
+    For MODIFIED lines, collects word-level highlights instead of line-level.
+    For ADDED/REMOVED lines, uses line-level highlights.
+    
     Args:
         comparison: ComparisonResult with diff information.
         is_file_a: True for file A highlights, False for file B.
@@ -47,26 +50,133 @@ def collect_highlights(comparison: ComparisonResult, is_file_a: bool) -> Dict[in
         if diff.diff_type == DiffType.EQUAL:
             continue
         
-        # Determine which page and line object to use
+        # Determine which page, line object, and word diffs to use
         if is_file_a:
             page_num = diff.page_a
             line_obj = diff.line_obj_a
+            word_diffs = diff.word_diffs_a
             # For file A, highlight removed and modified lines
             if diff.diff_type not in (DiffType.REMOVED, DiffType.MODIFIED):
                 continue
         else:
             page_num = diff.page_b
             line_obj = diff.line_obj_b
+            word_diffs = diff.word_diffs_b
             # For file B, highlight added and modified lines
             if diff.diff_type not in (DiffType.ADDED, DiffType.MODIFIED):
                 continue
         
-        if page_num > 0 and line_obj is not None:
-            if page_num not in page_highlights:
-                page_highlights[page_num] = []
+        if page_num <= 0 or line_obj is None:
+            continue
+        
+        if page_num not in page_highlights:
+            page_highlights[page_num] = []
+        
+        # For MODIFIED lines with word-level diffs, use word bboxes
+        if diff.diff_type == DiffType.MODIFIED and word_diffs:
+            word_highlights = _collect_word_highlights(word_diffs, line_obj, page_num)
+            if word_highlights:
+                page_highlights[page_num].extend(word_highlights)
+            else:
+                # Fallback to line-level if no word highlights found
+                page_highlights[page_num].append(
+                    HighlightInfo(line_obj.bbox, diff.diff_type, page_num)
+                )
+        else:
+            # For ADDED/REMOVED, use line-level bbox
             page_highlights[page_num].append(
                 HighlightInfo(line_obj.bbox, diff.diff_type, page_num)
             )
+    
+    return page_highlights
+
+
+def _collect_word_highlights(word_diffs: List[WordDiff], line_obj: "TextLine", 
+                             page_num: int) -> List[HighlightInfo]:
+    """Collect highlights for changed words in a modified line.
+    
+    Merges adjacent changed words into single highlight regions.
+    
+    Args:
+        word_diffs: List of WordDiff objects with position info.
+        line_obj: TextLine object for fallback bbox.
+        page_num: Page number for the highlights.
+        
+    Returns:
+        List of HighlightInfo for changed words.
+    """
+    highlights = []
+    
+    # Collect bboxes for changed words (non-EQUAL)
+    changed_bboxes = []
+    for word_diff in word_diffs:
+        if word_diff.diff_type == DiffType.EQUAL:
+            continue
+        
+        bbox = word_diff.bbox
+        if bbox:
+            changed_bboxes.append((bbox, word_diff.diff_type))
+    
+    if not changed_bboxes:
+        return highlights
+    
+    # Merge adjacent bboxes (on same line, close together horizontally)
+    merged = _merge_adjacent_bboxes(changed_bboxes, line_obj.bbox)
+    
+    for bbox, diff_type in merged:
+        highlights.append(HighlightInfo(bbox, diff_type, page_num))
+    
+    return highlights
+
+
+def _merge_adjacent_bboxes(bboxes: List[Tuple[Tuple[float, float, float, float], DiffType]],
+                           line_bbox: Tuple[float, float, float, float]) -> List[Tuple[Tuple[float, float, float, float], DiffType]]:
+    """Merge adjacent bounding boxes into larger regions.
+    
+    Args:
+        bboxes: List of (bbox, diff_type) tuples, sorted by x0.
+        line_bbox: Line bounding box for reference.
+        
+    Returns:
+        Merged list of (bbox, diff_type) tuples.
+    """
+    if not bboxes:
+        return []
+    
+    # Sort by x0 (left edge)
+    sorted_bboxes = sorted(bboxes, key=lambda x: x[0][0])
+    
+    # Threshold for merging (in points, roughly character width)
+    merge_threshold = 10.0
+    
+    merged = []
+    current_bbox = sorted_bboxes[0][0]
+    current_type = sorted_bboxes[0][1]
+    
+    for i in range(1, len(sorted_bboxes)):
+        bbox, diff_type = sorted_bboxes[i]
+        
+        # Check if should merge (same diff type and close enough)
+        gap = bbox[0] - current_bbox[2]  # x0 of new - x1 of current
+        
+        if diff_type == current_type and gap <= merge_threshold:
+            # Merge by extending current bbox
+            current_bbox = (
+                min(current_bbox[0], bbox[0]),  # x0
+                min(current_bbox[1], bbox[1]),  # y0
+                max(current_bbox[2], bbox[2]),  # x1
+                max(current_bbox[3], bbox[3])   # y1
+            )
+        else:
+            # Save current and start new
+            merged.append((current_bbox, current_type))
+            current_bbox = bbox
+            current_type = diff_type
+    
+    # Don't forget the last one
+    merged.append((current_bbox, current_type))
+    
+    return merged
     
     return page_highlights
 

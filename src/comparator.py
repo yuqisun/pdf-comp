@@ -7,10 +7,10 @@ with support for position-aware comparison.
 import difflib
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Tuple, Optional, TYPE_CHECKING
+from typing import List, Tuple, Optional, Dict, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .extractor import TextLine
+    from .extractor import TextLine, TextSpan
 
 
 class DiffType(Enum):
@@ -24,10 +24,36 @@ class DiffType(Enum):
 
 @dataclass
 class WordDiff:
-    """Represents a word-level difference."""
+    """Represents a word-level difference with position information."""
     
     text: str
     diff_type: DiffType
+    spans: List["TextSpan"] = field(default_factory=list)  # Associated spans with bbox info
+    char_bbox: Optional[Tuple[float, float, float, float]] = None  # Direct bbox from char positions
+    
+    @property
+    def bbox(self) -> Optional[Tuple[float, float, float, float]]:
+        """Get bounding box for this diff.
+        
+        Returns char_bbox if available, otherwise merges span bboxes.
+        
+        Returns:
+            Tuple (x0, y0, x1, y1) or None if no position info.
+        """
+        # Prefer char_bbox (more precise)
+        if self.char_bbox is not None:
+            return self.char_bbox
+        
+        # Fallback to span-based bbox
+        if not self.spans:
+            return None
+        
+        x0 = min(span.bbox[0] for span in self.spans)
+        y0 = min(span.bbox[1] for span in self.spans)
+        x1 = max(span.bbox[2] for span in self.spans)
+        y1 = max(span.bbox[3] for span in self.spans)
+        
+        return (x0, y0, x1, y1)
 
 
 @dataclass
@@ -183,15 +209,19 @@ class TextComparator:
                     
                     if line_a and line_b:
                         # Both lines exist - this is a modification
-                        word_diffs_a, word_diffs_b = self._compare_words(line_a, line_b)
+                        line_obj_a = self._get_line_obj_a(idx_a)
+                        line_obj_b = self._get_line_obj_b(idx_b)
+                        word_diffs_a, word_diffs_b = self._compare_words(
+                            line_a, line_b, line_obj_a, line_obj_b
+                        )
                         line_diffs.append(LineDiff(
                             line_a=line_a,
                             line_b=line_b,
                             diff_type=DiffType.MODIFIED,
                             word_diffs_a=word_diffs_a,
                             word_diffs_b=word_diffs_b,
-                            line_obj_a=self._get_line_obj_a(idx_a),
-                            line_obj_b=self._get_line_obj_b(idx_b),
+                            line_obj_a=line_obj_a,
+                            line_obj_b=line_obj_b,
                             page_a=self._get_page_a(idx_a),
                             page_b=self._get_page_b(idx_b)
                         ))
@@ -246,46 +276,86 @@ class TextComparator:
             line_diffs=line_diffs
         )
     
-    def _compare_words(self, line_a: str, line_b: str) -> Tuple[List[WordDiff], List[WordDiff]]:
-        """Compare two lines at word level.
+    def _compare_words(self, line_a: str, line_b: str,
+                       line_obj_a: Optional["TextLine"] = None,
+                       line_obj_b: Optional["TextLine"] = None) -> Tuple[List[WordDiff], List[WordDiff]]:
+        """Compare two lines at character level with position tracking.
+        
+        Uses character-level diff to identify changed regions, then creates
+        WordDiff objects with bbox information from char_bboxes.
         
         Args:
             line_a: Line from file A.
             line_b: Line from file B.
+            line_obj_a: Optional TextLine object from file A (for char positions).
+            line_obj_b: Optional TextLine object from file B (for char positions).
             
         Returns:
             Tuple of (word_diffs_a, word_diffs_b).
         """
-        words_a = line_a.split()
-        words_b = line_b.split()
+        # Use character-level comparison for precise highlighting
+        matcher = difflib.SequenceMatcher(None, line_a, line_b)
         
         word_diffs_a = []
         word_diffs_b = []
         
-        matcher = difflib.SequenceMatcher(None, words_a, words_b)
-        
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
             if tag == "equal":
-                for i in range(i1, i2):
-                    word_diffs_a.append(WordDiff(words_a[i], DiffType.EQUAL))
-                for j in range(j1, j2):
-                    word_diffs_b.append(WordDiff(words_b[j], DiffType.EQUAL))
+                # Equal parts - no highlighting needed
+                text_a = line_a[i1:i2]
+                text_b = line_b[j1:j2]
+                if text_a.strip():
+                    word_diffs_a.append(WordDiff(text_a, DiffType.EQUAL))
+                if text_b.strip():
+                    word_diffs_b.append(WordDiff(text_b, DiffType.EQUAL))
             
             elif tag == "replace":
-                for i in range(i1, i2):
-                    word_diffs_a.append(WordDiff(words_a[i], DiffType.MODIFIED))
-                for j in range(j1, j2):
-                    word_diffs_b.append(WordDiff(words_b[j], DiffType.MODIFIED))
+                # Changed region
+                text_a = line_a[i1:i2]
+                text_b = line_b[j1:j2]
+                bbox_a = self._get_char_range_bbox(line_obj_a, i1, i2)
+                bbox_b = self._get_char_range_bbox(line_obj_b, j1, j2)
+                
+                if text_a.strip():
+                    word_diffs_a.append(WordDiff(text_a, DiffType.MODIFIED, 
+                                                 spans=[], char_bbox=bbox_a))
+                if text_b.strip():
+                    word_diffs_b.append(WordDiff(text_b, DiffType.MODIFIED,
+                                                 spans=[], char_bbox=bbox_b))
             
             elif tag == "delete":
-                for i in range(i1, i2):
-                    word_diffs_a.append(WordDiff(words_a[i], DiffType.REMOVED))
+                # Deleted from A
+                text_a = line_a[i1:i2]
+                bbox_a = self._get_char_range_bbox(line_obj_a, i1, i2)
+                if text_a.strip():
+                    word_diffs_a.append(WordDiff(text_a, DiffType.REMOVED,
+                                                 spans=[], char_bbox=bbox_a))
             
             elif tag == "insert":
-                for j in range(j1, j2):
-                    word_diffs_b.append(WordDiff(words_b[j], DiffType.ADDED))
+                # Added in B
+                text_b = line_b[j1:j2]
+                bbox_b = self._get_char_range_bbox(line_obj_b, j1, j2)
+                if text_b.strip():
+                    word_diffs_b.append(WordDiff(text_b, DiffType.ADDED,
+                                                 spans=[], char_bbox=bbox_b))
         
         return word_diffs_a, word_diffs_b
+    
+    def _get_char_range_bbox(self, line_obj: Optional["TextLine"], 
+                              start: int, end: int) -> Optional[Tuple[float, float, float, float]]:
+        """Get merged bbox for a character range in a line.
+        
+        Args:
+            line_obj: TextLine object with char_bboxes.
+            start: Start character index.
+            end: End character index.
+            
+        Returns:
+            Merged bbox or None.
+        """
+        if line_obj is None:
+            return None
+        return line_obj.get_substring_bbox(start, end)
 
 
 def compare_texts(lines_a: List[str], lines_b: List[str],

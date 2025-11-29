@@ -5,9 +5,17 @@ Extract text content from PDF files using PyMuPDF, preserving position informati
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Tuple, Optional
 
 import fitz  # PyMuPDF
+
+
+@dataclass
+class CharInfo:
+    """Represents a single character with position information."""
+    
+    char: str
+    bbox: Tuple[float, float, float, float]  # (x0, y0, x1, y1)
 
 
 @dataclass
@@ -18,6 +26,7 @@ class TextSpan:
     bbox: Tuple[float, float, float, float]  # (x0, y0, x1, y1)
     font_size: float = 12.0
     font_name: str = ""
+    chars: List[CharInfo] = field(default_factory=list)  # Character-level positions
     
     @property
     def x0(self) -> float:
@@ -43,6 +52,7 @@ class TextLine:
     text: str
     bbox: Tuple[float, float, float, float]  # (x0, y0, x1, y1)
     spans: List[TextSpan] = field(default_factory=list)
+    char_bboxes: List[Tuple[float, float, float, float]] = field(default_factory=list)  # Per-character bboxes
     
     @property
     def x0(self) -> float:
@@ -59,6 +69,42 @@ class TextLine:
     @property
     def y1(self) -> float:
         return self.bbox[3]
+    
+    def get_char_bbox(self, char_idx: int) -> Optional[Tuple[float, float, float, float]]:
+        """Get bbox for a specific character index."""
+        if 0 <= char_idx < len(self.char_bboxes):
+            return self.char_bboxes[char_idx]
+        return None
+    
+    def get_substring_bbox(self, start: int, end: int) -> Optional[Tuple[float, float, float, float]]:
+        """Get merged bbox for a substring (start to end, exclusive).
+        
+        Args:
+            start: Start character index (inclusive).
+            end: End character index (exclusive).
+            
+        Returns:
+            Merged bbox or None if indices are invalid.
+        """
+        if not self.char_bboxes or start >= end:
+            return None
+        
+        start = max(0, start)
+        end = min(end, len(self.char_bboxes))
+        
+        if start >= end:
+            return None
+        
+        relevant_bboxes = self.char_bboxes[start:end]
+        if not relevant_bboxes:
+            return None
+        
+        x0 = min(b[0] for b in relevant_bboxes)
+        y0 = min(b[1] for b in relevant_bboxes)
+        x1 = max(b[2] for b in relevant_bboxes)
+        y1 = max(b[3] for b in relevant_bboxes)
+        
+        return (x0, y0, x1, y1)
 
 
 @dataclass
@@ -193,8 +239,8 @@ class PDFExtractor:
         width = rect.width
         height = rect.height
         
-        # Extract text with detailed information using "dict" format
-        text_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
+        # Extract text with character-level detail using "rawdict" format
+        text_dict = page.get_text("rawdict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
         
         blocks = []
         all_lines = []
@@ -216,19 +262,33 @@ class PDFExtractor:
                 
                 spans = []
                 line_text_parts = []
+                line_char_bboxes = []  # Collect all character bboxes for the line
                 
                 for span in line.get("spans", []):
-                    span_text = span.get("text", "")
                     span_bbox = span.get("bbox", (0, 0, 0, 0))
                     font_size = span.get("size", 12.0)
                     font_name = span.get("font", "")
+                    
+                    # Extract character-level positions from rawdict
+                    char_infos = []
+                    span_text_chars = []
+                    for char_data in span.get("chars", []):
+                        char = char_data.get("c", "")
+                        char_bbox = char_data.get("bbox", (0, 0, 0, 0))
+                        char_infos.append(CharInfo(char=char, bbox=char_bbox))
+                        span_text_chars.append(char)
+                        line_char_bboxes.append(char_bbox)
+                    
+                    # Build span text from characters (rawdict doesn't have 'text' field)
+                    span_text = "".join(span_text_chars)
                     
                     if span_text.strip():
                         spans.append(TextSpan(
                             text=span_text,
                             bbox=span_bbox,
                             font_size=font_size,
-                            font_name=font_name
+                            font_name=font_name,
+                            chars=char_infos
                         ))
                         line_text_parts.append(span_text)
                 
@@ -238,7 +298,8 @@ class PDFExtractor:
                     text_line = TextLine(
                         text=line_text,
                         bbox=line_bbox,
-                        spans=spans
+                        spans=spans,
+                        char_bboxes=line_char_bboxes
                     )
                     block_lines.append(text_line)
                     all_lines.append(text_line)

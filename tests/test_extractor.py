@@ -51,7 +51,7 @@ class TestPDFExtractor:
         pdf_file = tmp_path / "single.pdf"
         pdf_file.write_bytes(b"%PDF-1.4")
         
-        # Mock fitz page
+        # Mock fitz page - rawdict format with chars
         mock_page = MagicMock()
         mock_page.rect.width = 595
         mock_page.rect.height = 842
@@ -63,11 +63,40 @@ class TestPDFExtractor:
                     "lines": [
                         {
                             "bbox": (10, 10, 200, 25),
-                            "spans": [{"text": "Hello World", "bbox": (10, 10, 200, 25), "size": 12, "font": "Arial"}]
+                            "spans": [{
+                                "bbox": (10, 10, 200, 25), 
+                                "size": 12, 
+                                "font": "Arial",
+                                "chars": [
+                                    {"c": "H", "bbox": (10, 10, 20, 25)},
+                                    {"c": "e", "bbox": (20, 10, 30, 25)},
+                                    {"c": "l", "bbox": (30, 10, 40, 25)},
+                                    {"c": "l", "bbox": (40, 10, 50, 25)},
+                                    {"c": "o", "bbox": (50, 10, 60, 25)},
+                                    {"c": " ", "bbox": (60, 10, 70, 25)},
+                                    {"c": "W", "bbox": (70, 10, 80, 25)},
+                                    {"c": "o", "bbox": (80, 10, 90, 25)},
+                                    {"c": "r", "bbox": (90, 10, 100, 25)},
+                                    {"c": "l", "bbox": (100, 10, 110, 25)},
+                                    {"c": "d", "bbox": (110, 10, 200, 25)},
+                                ]
+                            }]
                         },
                         {
                             "bbox": (10, 30, 150, 45),
-                            "spans": [{"text": "Line 2", "bbox": (10, 30, 150, 45), "size": 12, "font": "Arial"}]
+                            "spans": [{
+                                "bbox": (10, 30, 150, 45), 
+                                "size": 12, 
+                                "font": "Arial",
+                                "chars": [
+                                    {"c": "L", "bbox": (10, 30, 20, 45)},
+                                    {"c": "i", "bbox": (20, 30, 30, 45)},
+                                    {"c": "n", "bbox": (30, 30, 40, 45)},
+                                    {"c": "e", "bbox": (40, 30, 50, 45)},
+                                    {"c": " ", "bbox": (50, 30, 60, 45)},
+                                    {"c": "2", "bbox": (60, 30, 150, 45)},
+                                ]
+                            }]
                         }
                     ]
                 }
@@ -97,11 +126,13 @@ class TestPDFExtractor:
         pdf_file = tmp_path / "multi.pdf"
         pdf_file.write_bytes(b"%PDF-1.4")
         
-        # Create mock pages with proper structure
+        # Create mock pages with rawdict format (chars instead of text)
         def create_mock_page(text):
             mock_page = MagicMock()
             mock_page.rect.width = 595
             mock_page.rect.height = 842
+            # Build chars from text
+            chars = [{"c": c, "bbox": (10 + i*10, 10, 20 + i*10, 25)} for i, c in enumerate(text)]
             mock_page.get_text.return_value = {
                 "blocks": [
                     {
@@ -110,7 +141,12 @@ class TestPDFExtractor:
                         "lines": [
                             {
                                 "bbox": (10, 10, 200, 25),
-                                "spans": [{"text": text, "bbox": (10, 10, 200, 25), "size": 12, "font": "Arial"}]
+                                "spans": [{
+                                    "bbox": (10, 10, 200, 25), 
+                                    "size": 12, 
+                                    "font": "Arial",
+                                    "chars": chars
+                                }]
                             }
                         ]
                     }
